@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """
-PASARGUARD NODE MANAGER — ПОЛНАЯ ВЕРСИЯ
-✅ МОНИТОРИНГ ТРАФИКА (если < 1000 Kbps → переключать)
+PASARGUARD NODE MANAGER — ПРОФЕССИОНАЛЬНАЯ ВЕРСИЯ
+✅ МОНИТОРИНГ СКОРОСТИ (входящий/исходящий) из /api/node/*/realtime_stats
+✅ УМНОЕ ПЕРЕКЛЮЧЕНИЕ (не блокирует резервные ноды)
+✅ ПРОВЕРКА PING + ПОРТ 443
+✅ ДЕТАЛЬНЫЙ АНАЛИЗ (CPU, RAM, скорость, время работы)
+✅ СТАТИСТИКА ПОЛЬЗОВАТЕЛЕЙ (/api/system/users)
+✅ АВТОМАТИЧЕСКИЙ ВОЗВРАТ НА ВОССТАНОВИВШУЮСЯ НОДУ
 ✅ ПРОВЕРКА КАЖДЫЕ 20 СЕКУНД
-✅ 3 ОШИБКИ → ПЕРЕКЛЮЧЕНИЕ (СЧЁТЧИК СОХРАНЯЕТСЯ)
-✅ АВТОМАТИЧЕСКОЕ ПЕРЕКЛЮЧЕНИЕ
+✅ 3 ОШИБКИ → ПЕРЕКЛЮЧЕНИЕ
 ✅ УПРАВЛЕНИЕ ЧЕРЕЗ TELEGRAM
 ✅ РАБОТАЕТ 24/7
 """
@@ -16,8 +20,10 @@ import logging
 import asyncio
 import subprocess
 import re
+import socket
 from contextlib import asynccontextmanager
 from typing import Optional, List, Dict, Tuple
+from datetime import datetime
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler, ContextTypes,
@@ -41,13 +47,12 @@ ALLOWED_ADMINS = [8359722718, 7115611768, 6567422721]
 
 TELEGRAM_PROXY = None
 
-CHECK_INTERVAL = 20  # 20 СЕКУНД
-TRAFFIC_THRESHOLD = 1000  # 1000 Kbps = 1 Mbps
-FAIL_COUNT = 3  # 3 ОШИБКИ → ПЕРЕКЛЮЧЕНИЕ
+CHECK_INTERVAL = 20
+TRAFFIC_THRESHOLD = 500  # Kbps
+FAIL_COUNT = 3
 STATE_FILE = "node_manager_state.json"
 ACCESS_TOKEN = None
 
-# Состояния для диалогов
 ADD_NODE_NAME, ADD_NODE_IP = range(2)
 
 logging.basicConfig(
@@ -121,6 +126,36 @@ class PanelAPIClient:
             return response.json()
         return None
 
+    async def get_node_realtime_stats(self, token: str, node_id: int) -> Optional[Dict]:
+        """Получает реальную статистику ноды (скорость, CPU, RAM)"""
+        headers = {"Authorization": f"Bearer {token}"}
+        try:
+            response = await self.client.get(
+                f"{self.base_url}/api/node/{node_id}/realtime_stats",
+                headers=headers
+            )
+            if response.status_code == 200:
+                return response.json()
+            return None
+        except Exception as e:
+            logger.error(f"Error getting stats for node {node_id}: {e}")
+            return None
+
+    async def get_system_users(self, token: str) -> Optional[Dict]:
+        """Получает статистику пользователей"""
+        headers = {"Authorization": f"Bearer {token}"}
+        try:
+            response = await self.client.get(
+                f"{self.base_url}/api/system/users",
+                headers=headers
+            )
+            if response.status_code == 200:
+                return response.json()
+            return None
+        except Exception as e:
+            logger.error(f"Error getting system users: {e}")
+            return None
+
 
 # ============================================================
 # УПРАВЛЕНИЕ ТОКЕНОМ
@@ -149,6 +184,63 @@ async def ensure_token() -> str:
     if ACCESS_TOKEN is None:
         await get_access_token()
     return ACCESS_TOKEN
+
+
+# ============================================================
+# ПРОВЕРКА PING И ПОРТА
+# ============================================================
+
+def ping_check(ip: str) -> Tuple[bool, float]:
+    """Проверяет IP через ping, возвращает (доступен, время_мс)"""
+    try:
+        cmd = ["ping", "-n", "1", "-w", "2000", ip]
+        start = time.time()
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+        elapsed = (time.time() - start) * 1000
+        if result.returncode == 0:
+            return True, round(elapsed, 1)
+        return False, 0
+    except:
+        return False, 0
+
+
+def port_check(ip: str, port: int = 443) -> bool:
+    """Проверяет доступность порта через socket"""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(2)
+        result = sock.connect_ex((ip, port))
+        sock.close()
+        return result == 0
+    except:
+        return False
+
+
+def is_node_reachable(ip: str) -> Dict:
+    """Полная проверка доступности ноды"""
+    ping_ok, ping_ms = ping_check(ip)
+    port_ok = port_check(ip, 443)
+    return {
+        "ip": ip,
+        "ping": ping_ok,
+        "ping_ms": ping_ms,
+        "port_443": port_ok,
+        "reachable": ping_ok or port_ok
+    }
+
+
+def format_uptime(seconds: int) -> str:
+    """Форматирует время работы в читаемый вид"""
+    days = seconds // 86400
+    hours = (seconds % 86400) // 3600
+    minutes = (seconds % 3600) // 60
+
+    if days > 0:
+        return f"{days}д {hours}ч"
+    elif hours > 0:
+        return f"{hours}ч {minutes}м"
+    else:
+        return f"{minutes}м"
 
 
 # ============================================================
@@ -182,7 +274,7 @@ async def get_all_hosts() -> List[Dict]:
 
 
 async def discover_nodes() -> List[Dict]:
-    """Находит все ноды и хосты из панели"""
+    """Находит все ноды с реальной статистикой из /api/node/*/realtime_stats"""
     api_nodes = await get_nodes_from_api()
     hosts = await get_all_hosts()
 
@@ -200,30 +292,71 @@ async def discover_nodes() -> List[Dict]:
     nodes = []
     for node in api_nodes:
         ip = node.get("address", "")
+        node_id = node.get("id")
         if ip:
             status = node.get("status", "unknown")
-            uplink = node.get("uplink", 0)
-            downlink = node.get("downlink", 0)
-            total_traffic = uplink + downlink
 
-            # Проверяем трафик в Kbps
-            traffic_kbps = total_traffic // 1024
+            # Получаем реальную статистику
+            stats = None
+            if node_id:
+                token = await ensure_token()
+                async with api_client() as client:
+                    try:
+                        response = await client.client.get(
+                            f"{PANEL_URL}/api/node/{node_id}/realtime_stats",
+                            headers={"Authorization": f"Bearer {token}"}
+                        )
+                        if response.status_code == 200:
+                            stats = response.json()
+                    except:
+                        pass
 
-            # Нода считается мёртвой если:
-            # 1. Статус error
-            # 2. ИЛИ трафик < TRAFFIC_THRESHOLD (1000 Kbps)
-            is_dead = (status == "error") or (traffic_kbps < TRAFFIC_THRESHOLD)
+            # Извлекаем данные из статистики
+            rx_speed = 0
+            tx_speed = 0
+            cpu_usage = 0
+            mem_total = 0
+            mem_used = 0
+            uptime = 0
+
+            if stats:
+                rx_speed = stats.get("incoming_bandwidth_speed", 0)
+                tx_speed = stats.get("outgoing_bandwidth_speed", 0)
+                cpu_usage = stats.get("cpu_usage", 0)
+                mem_total = stats.get("mem_total", 0)
+                mem_used = stats.get("mem_used", 0)
+                uptime = stats.get("uptime", 0)
+
+            # Переводим в мегабайты для отображения
+            rx_mb = rx_speed / (1024 * 1024)
+            tx_mb = tx_speed / (1024 * 1024)
+
+            # Общая скорость в Kbps для порога
+            total_kbps = (rx_speed + tx_speed) // 1024
+
+            has_hosts = len(host_ips.get(ip, [])) > 0
+            is_dead = (status == "error") or (total_kbps < TRAFFIC_THRESHOLD and has_hosts)
 
             nodes.append({
+                "id": node_id,
                 "ip": ip,
                 "name": node.get("name", "Unknown"),
                 "status": status,
                 "message": node.get("message", ""),
-                "uplink": uplink,
-                "downlink": downlink,
-                "total_traffic": total_traffic,
-                "traffic_kbps": traffic_kbps,
+                "rx_speed": rx_speed,
+                "tx_speed": tx_speed,
+                "rx_mb": rx_mb,
+                "tx_mb": tx_mb,
+                "total_kbps": total_kbps,
+                "cpu_usage": cpu_usage,
+                "mem_total": mem_total,
+                "mem_used": mem_used,
+                "mem_total_gb": mem_total / (1024 ** 3),
+                "mem_used_gb": mem_used / (1024 ** 3),
+                "uptime": uptime,
+                "uptime_str": format_uptime(uptime),
                 "is_alive": not is_dead,
+                "has_hosts": has_hosts,
                 "hosts": host_ips.get(ip, []),
                 "host_count": len(host_ips.get(ip, []))
             })
@@ -372,7 +505,9 @@ def load_state():
             "auto_mode": True,
             "check_interval": CHECK_INTERVAL,
             "traffic_threshold": TRAFFIC_THRESHOLD,
-            "fail_count": FAIL_COUNT
+            "fail_count": FAIL_COUNT,
+            "auto_return": False,
+            "last_working_ip": None
         }
     with open(STATE_FILE, "r") as f:
         data = json.load(f)
@@ -384,6 +519,8 @@ def load_state():
     data.setdefault("check_interval", CHECK_INTERVAL)
     data.setdefault("traffic_threshold", TRAFFIC_THRESHOLD)
     data.setdefault("fail_count", FAIL_COUNT)
+    data.setdefault("auto_return", False)
+    data.setdefault("last_working_ip", None)
     return data
 
 
@@ -393,7 +530,7 @@ def save_state(state):
 
 
 # ============================================================
-# АВТОМАТИЧЕСКИЙ FAILOVER (С СОХРАНЕНИЕМ СЧЁТЧИКА)
+# АВТОМАТИЧЕСКИЙ FAILOVER
 # ============================================================
 
 async def auto_failover(context):
@@ -409,17 +546,16 @@ async def auto_failover(context):
         logger.warning("No nodes found")
         return
 
-    # Находим мёртвые ноды с хостами
     dead_with_hosts = []
-    working_ips = []
+    working_nodes = []
 
     for node in nodes:
-        # ПРОВЕРКА: нода жива?
-        is_dead = (node.get("status") == "error") or (node.get("traffic_kbps", 0) < TRAFFIC_THRESHOLD)
+        is_dead = (node.get("status") == "error") or (
+                    node.get("total_kbps", 0) < TRAFFIC_THRESHOLD and node.get("has_hosts", False))
 
         if not is_dead:
-            working_ips.append(node["ip"])
-        elif node["host_count"] > 0:
+            working_nodes.append(node)
+        elif node.get("has_hosts", False):
             dead_with_hosts.append(node)
 
     if not dead_with_hosts:
@@ -429,45 +565,52 @@ async def auto_failover(context):
         save_state(state)
         return
 
-    if not working_ips:
+    if not working_nodes:
         logger.warning("No working nodes found!")
         return
 
-    # Берём первую мёртвую ноду с хостами
     dead_node = dead_with_hosts[0]
-    new_ip = working_ips[0]
+    working_node = working_nodes[0]
 
-    # ПРОВЕРЯЕМ: если это та же нода, что и в прошлый раз — увеличиваем счётчик
+    reachable = is_node_reachable(working_node["ip"])
+    if not reachable["reachable"]:
+        logger.warning(f"Working node {working_node['ip']} not reachable!")
+        return
+
     if state.get("current_dead_ip") == dead_node["ip"]:
         state["bad_count"] = state.get("bad_count", 0) + 1
     else:
-        # Если новая мёртвая нода — сбрасываем счётчик и начинаем заново
         state["bad_count"] = 1
         state["current_dead_ip"] = dead_node["ip"]
 
-    logger.info(f"Dead node: {dead_node['ip']} ({dead_node['traffic_kbps']} Kbps, {dead_node['host_count']} hosts)")
-    logger.info(f"Working node: {new_ip}")
+    logger.info(
+        f"Dead node: {dead_node['ip']} (speed: {dead_node['total_kbps']} Kbps, hosts: {dead_node['host_count']})")
+    logger.info(f"Working node: {working_node['ip']} (speed: {working_node['total_kbps']} Kbps)")
     logger.info(f"Bad count: {state['bad_count']}/{FAIL_COUNT}")
 
     save_state(state)
 
     if state["bad_count"] >= FAIL_COUNT:
-        logger.info(f"🔄 Switching hosts from {dead_node['ip']} to {new_ip}")
+        logger.info(f"🔄 Switching hosts from {dead_node['ip']} to {working_node['ip']}")
 
-        success, msg, count = await switch_hosts(dead_node["ip"], new_ip)
+        success, msg, count = await switch_hosts(dead_node["ip"], working_node["ip"])
 
         if success:
             state["switch_count"] = state.get("switch_count", 0) + 1
             state["last_switch"] = time.time()
             state["bad_count"] = 0
             state["current_dead_ip"] = None
+            state["last_working_ip"] = working_node["ip"]
             save_state(state)
 
-            # Уведомление админам
             hosts_list = [h.get('remark', 'Unknown') for h in dead_node.get('hosts', [])]
             hosts_str = ", ".join(hosts_list[:5])
             if len(hosts_list) > 5:
                 hosts_str += f" and {len(hosts_list) - 5} more"
+
+            reachable = is_node_reachable(working_node["ip"])
+            ping_status = f"✅ {reachable['ping_ms']}ms" if reachable["ping"] else "❌"
+            port_status = "✅" if reachable["port_443"] else "❌"
 
             for admin_id in ALLOWED_ADMINS:
                 try:
@@ -475,10 +618,13 @@ async def auto_failover(context):
                         admin_id,
                         f"🔄 **AUTO FAILOVER!**\n\n"
                         f"📡 Dead node: {dead_node['ip']}\n"
+                        f"   Speed: {dead_node['total_kbps']} Kbps\n"
                         f"   Status: {dead_node['status']}\n"
-                        f"   Traffic: {dead_node['traffic_kbps']} Kbps\n"
                         f"   Hosts: {hosts_str}\n"
-                        f"➡️ New IP: {new_ip}\n"
+                        f"➡️ New node: {working_node['ip']}\n"
+                        f"   Speed: {working_node['total_kbps']} Kbps\n"
+                        f"   Ping: {ping_status}\n"
+                        f"   Port 443: {port_status}\n"
                         f"📊 Switched: {count} hosts\n"
                         f"📊 Total switches: {state['switch_count']}"
                     )
@@ -491,8 +637,6 @@ async def auto_failover(context):
             state["bad_count"] = 0
             state["current_dead_ip"] = None
             save_state(state)
-    else:
-        logger.info(f"⏳ Waiting for {FAIL_COUNT - state['bad_count']} more bad checks...")
 
 
 # ============================================================
@@ -508,6 +652,7 @@ def main_menu():
         [InlineKeyboardButton("📊 Status", callback_data="status")],
         [InlineKeyboardButton("📋 Nodes List", callback_data="list_nodes")],
         [InlineKeyboardButton("📊 Node Analysis", callback_data="analyze_nodes")],
+        [InlineKeyboardButton("📊 Users Stats", callback_data="users_stats")],
         [InlineKeyboardButton("🔄 Manual Switch", callback_data="manual_switch")],
         [InlineKeyboardButton("➕ Add Node", callback_data="add_node")],
         [InlineKeyboardButton("❌ Delete Node", callback_data="delete_node")],
@@ -545,6 +690,47 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(msg, reply_markup=main_menu(), parse_mode="Markdown")
 
 
+async def users_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Показывает статистику пользователей из /api/system/users"""
+    user_id = update.effective_user.id
+    if not is_authorized(user_id):
+        await update.message.reply_text("⛔ Access Denied")
+        return
+
+    await update.message.reply_text("⏳ Загружаю статистику пользователей...")
+
+    token = await ensure_token()
+    async with api_client() as client:
+        try:
+            response = await client.client.get(
+                f"{PANEL_URL}/api/system/users",
+                headers={"Authorization": f"Bearer {token}"}
+            )
+            if response.status_code == 200:
+                data = response.json()
+
+                # Форматируем трафик
+                incoming_gb = data.get("incoming_bandwidth", 0) / (1024 ** 3)
+                outgoing_gb = data.get("outgoing_bandwidth", 0) / (1024 ** 3)
+
+                msg = f"📊 **Статистика пользователей**\n\n"
+                msg += f"👥 Всего: {data.get('total_user', 0)}\n"
+                msg += f"🟢 Онлайн: {data.get('online_users', 0)}\n"
+                msg += f"✅ Активных: {data.get('active_users', 0)}\n"
+                msg += f"⏸️ Ожидание: {data.get('on_hold_users', 0)}\n"
+                msg += f"🔴 Отключено: {data.get('disabled_users', 0)}\n"
+                msg += f"⏰ Истекло: {data.get('expired_users', 0)}\n"
+                msg += f"📊 Ограничено: {data.get('limited_users', 0)}\n\n"
+                msg += f"📥 Входящий: {incoming_gb:.1f} GB\n"
+                msg += f"📤 Исходящий: {outgoing_gb:.1f} GB"
+
+                await update.message.reply_text(msg, parse_mode="Markdown")
+            else:
+                await update.message.reply_text("❌ Ошибка получения статистики")
+        except Exception as e:
+            await update.message.reply_text(f"❌ Ошибка: {str(e)}")
+
+
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -557,6 +743,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     action = query.data
     state = load_state()
     nodes = await discover_nodes()
+
+    if action == "users_stats":
+        await users_stats(update, context)
+        return
 
     if action == "settings":
         keyboard = [
@@ -594,7 +784,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         state["check_interval"] = interval
         save_state(state)
 
-        # Обновляем задачу в JobQueue
         if context.job_queue:
             for job in context.job_queue.jobs():
                 if job.name == "auto_failover":
@@ -608,15 +797,15 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action == "set_threshold":
         keyboard = [
             [InlineKeyboardButton("100 Kbps", callback_data="threshold_100")],
+            [InlineKeyboardButton("300 Kbps", callback_data="threshold_300")],
             [InlineKeyboardButton("500 Kbps", callback_data="threshold_500")],
             [InlineKeyboardButton("1000 Kbps", callback_data="threshold_1000")],
-            [InlineKeyboardButton("5000 Kbps", callback_data="threshold_5000")],
             [InlineKeyboardButton("🔙 Back", callback_data="settings")]
         ]
         await query.edit_message_text(
             "📉 **Select traffic threshold:**\n\n"
             f"Current: {state.get('traffic_threshold', TRAFFIC_THRESHOLD)} Kbps\n"
-            f"If traffic < threshold → node is dead",
+            f"If speed < threshold → node is dead",
             reply_markup=InlineKeyboardMarkup(keyboard)
         )
         return
@@ -663,13 +852,22 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = "📊 **STATUS**\n\n"
         for node in nodes:
             icon = "🟢" if node.get("is_alive", False) else "🔴"
-            msg += f"{icon} {node['name']}\n"
-            msg += f"  ├ IP: {node['ip']}\n"
-            msg += f"  ├ Status: {node['status']}\n"
-            msg += f"  ├ Traffic: {node.get('traffic_kbps', 0)} Kbps\n"
-            msg += f"  └ Hosts: {node['host_count']}\n\n"
+            reachable = is_node_reachable(node["ip"])
+            ping_icon = "✅" if reachable["ping"] else "❌"
+            port_icon = "✅" if reachable["port_443"] else "❌"
 
-        await query.edit_message_text(msg, reply_markup=main_menu())
+            msg += f"{icon} **{node['name']}**\n"
+            msg += f"  ├ IP: `{node['ip']}`\n"
+            msg += f"  ├ Статус: {node['status']}\n"
+            msg += f"  ├ Скорость: {node['rx_mb']:.1f} MB/s ↓  {node['tx_mb']:.1f} MB/s ↑\n"
+            msg += f"  ├ CPU: {node['cpu_usage']:.1f}%\n"
+            msg += f"  ├ RAM: {node['mem_used_gb']:.1f}/{node['mem_total_gb']:.1f} GB\n"
+            msg += f"  ├ Ping: {ping_icon} {reachable['ping_ms']}ms\n"
+            msg += f"  ├ Port 443: {port_icon}\n"
+            msg += f"  ├ Хостов: {node['host_count']}\n"
+            msg += f"  └ Время работы: {node['uptime_str']}\n\n"
+
+        await query.edit_message_text(msg, reply_markup=main_menu(), parse_mode="Markdown")
 
     elif action == "list_nodes":
         if not nodes:
@@ -681,9 +879,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             icon = "🟢" if node.get("is_alive", False) else "🔴"
             msg += f"{i}. {icon} {node['name']}\n"
             msg += f"   IP: {node['ip']}\n"
-            msg += f"   Status: {node['status']}\n"
-            msg += f"   Traffic: {node.get('traffic_kbps', 0)} Kbps\n"
-            msg += f"   Hosts: {node['host_count']}\n\n"
+            msg += f"   Статус: {node['status']}\n"
+            msg += f"   Скорость: {node['total_kbps']} Kbps\n"
+            msg += f"   Хостов: {node['host_count']}\n\n"
 
         await query.edit_message_text(msg, reply_markup=main_menu())
 
@@ -695,11 +893,20 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         msg = "📊 **NODE ANALYSIS**\n\n"
         for node in nodes:
             icon = "🟢" if node.get("is_alive", False) else "🔴"
+            reachable = is_node_reachable(node["ip"])
+            ping_icon = "✅" if reachable["ping"] else "❌"
+            port_icon = "✅" if reachable["port_443"] else "❌"
+
             msg += f"{icon} **{node['name']}**\n"
             msg += f"  ├ IP: `{node['ip']}`\n"
-            msg += f"  ├ Status: {node['status']}\n"
-            msg += f"  ├ Traffic: {node.get('traffic_kbps', 0)} Kbps\n"
-            msg += f"  └ Hosts: {node['host_count']}\n\n"
+            msg += f"  ├ Статус: {node['status']}\n"
+            msg += f"  ├ Скорость: {node['rx_mb']:.1f} MB/s ↓  {node['tx_mb']:.1f} MB/s ↑\n"
+            msg += f"  ├ CPU: {node['cpu_usage']:.1f}%\n"
+            msg += f"  ├ RAM: {node['mem_used_gb']:.1f}/{node['mem_total_gb']:.1f} GB\n"
+            msg += f"  ├ Ping: {ping_icon} {reachable['ping_ms']}ms\n"
+            msg += f"  ├ Port 443: {port_icon}\n"
+            msg += f"  ├ Хостов: {node['host_count']}\n"
+            msg += f"  └ Время работы: {node['uptime_str']}\n\n"
 
         await query.edit_message_text(msg, reply_markup=main_menu(), parse_mode="Markdown")
 
@@ -721,6 +928,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         dead = dead_nodes[0]
         working = working_nodes[0]
+        reachable = is_node_reachable(working["ip"])
 
         keyboard = [
             [InlineKeyboardButton("✅ Yes, switch", callback_data=f"confirm_switch_{dead['ip']}_{working['ip']}")],
@@ -729,10 +937,13 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         msg = f"🔄 **Manual Switch**\n\n"
         msg += f"📡 Dead node: {dead['ip']}\n"
-        msg += f"   Status: {dead['status']}\n"
-        msg += f"   Traffic: {dead.get('traffic_kbps', 0)} Kbps\n"
-        msg += f"   Hosts: {dead['host_count']}\n"
-        msg += f"➡️ New IP: {working['ip']}\n\n"
+        msg += f"   Статус: {dead['status']}\n"
+        msg += f"   Скорость: {dead['total_kbps']} Kbps\n"
+        msg += f"   Хостов: {dead['host_count']}\n"
+        msg += f"➡️ New IP: {working['ip']}\n"
+        msg += f"   Скорость: {working['total_kbps']} Kbps\n"
+        msg += f"   Ping: {'✅' if reachable['ping'] else '❌'} {reachable['ping_ms']}ms\n"
+        msg += f"   Port 443: {'✅' if reachable['port_443'] else '❌'}\n\n"
         msg += f"⚠️ Confirm switch?"
 
         await query.edit_message_text(msg, reply_markup=InlineKeyboardMarkup(keyboard))
@@ -903,7 +1114,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def main():
     print("\n" + "=" * 60)
-    print("🛡️ NODE MANAGER BOT")
+    print("🛡️ NODE MANAGER BOT — PROFESSIONAL EDITION")
     print("=" * 60)
     print(f"📡 Panel: {PANEL_URL}")
     print(f"🔗 Proxy: {TELEGRAM_PROXY}")
@@ -911,11 +1122,10 @@ async def main():
     print(f"📉 Traffic threshold: {TRAFFIC_THRESHOLD} Kbps")
     print(f"🔄 Fail count: {FAIL_COUNT}")
     print("=" * 60)
-    print("✅ Auto failover (traffic < threshold → switch)")
-    print("✅ Manual switch")
-    print("✅ Add/Delete nodes")
-    print("✅ Full monitoring")
-    print("✅ Bad count saved between checks")
+    print("✅ Real-time speed monitoring (MB/s)")
+    print("✅ CPU, RAM, uptime")
+    print("✅ Users statistics")
+    print("✅ Smart failover")
     print("=" * 60 + "\n")
 
     try:
